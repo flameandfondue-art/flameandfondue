@@ -206,33 +206,46 @@ def prepare():
     p = choose(items, log)
     by_sku = {i["sku"]: i for i in items}
     angle = ANGLES[len(log) % len(ANGLES)]
-    caption, tags = write_caption(p, angle, len(log))
     today = datetime.date.today().isoformat()
     base = f"{today}-{len(log)+1:04d}"
     repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
     media_dir = os.path.join(ROOT, "out", "media")
     os.makedirs(media_dir, exist_ok=True)
+
     media_type, fname = "IMAGE", base + ".jpg"
+    drive_file = None
+    caption_hint = p["name"]
 
     if os.environ.get("POST_FORMAT", "reel") == "reel":
-        try:
-            scenes = [{"photo": fetch_photo(p["image_url"]), "title": p["name"], "sub": p["price"]}]
-            for sku in dict.fromkeys(p["included"]):
-                inc = by_sku.get(sku)
-                if inc and sku != p["sku"] and len(scenes) < 4:
-                    scenes.append({
-                        "photo": fetch_photo(inc["image_url"]),
-                        "title": inc["name"],
-                        "sub": (inc["desc"] or "")[:44],
-                    })
+        mp4_path = os.path.join(media_dir, base + ".mp4")
+        drive_file = fetch_drive_reel(mp4_path)
+        if drive_file:
             fname = base + ".mp4"
-            build_reel(os.path.join(media_dir, fname), scenes, TAGLINE, os.path.join(ROOT, "assets", "music"))
             media_type = "REELS"
-        except Exception as e:
-            print("Reel build failed, falling back to image card:", e)
-            fname = base + ".jpg"
+            caption_hint = f"{p['name']} (video file: {drive_file['name']})"
+        else:
+            try:
+                scenes = [{"photo": fetch_photo(p["image_url"]), "title": p["name"], "sub": p["price"]}]
+                for sku in dict.fromkeys(p["included"]):
+                    inc = by_sku.get(sku)
+                    if inc and sku != p["sku"] and len(scenes) < 4:
+                        scenes.append({
+                            "photo": fetch_photo(inc["image_url"]),
+                            "title": inc["name"],
+                            "sub": (inc["desc"] or "")[:44],
+                        })
+                fname = base + ".mp4"
+                build_reel(mp4_path, scenes, TAGLINE, os.path.join(ROOT, "assets", "music"))
+                media_type = "REELS"
+            except Exception as e:
+                print("Reel build failed, falling back to image card:", e)
+                fname = base + ".jpg"
+
     if media_type == "IMAGE":
         make_card(os.path.join(media_dir, fname), p["name"], p["price"], TAGLINE, dark=(len(log) % 2 == 1))
+
+    # Optional: pass caption_hint into write_caption if you update its signature
+    caption, tags = write_caption(p, angle, len(log))
 
     payload = {
         "sku": p["sku"],
@@ -240,6 +253,7 @@ def prepare():
         "date": today,
         "media_type": media_type,
         "media_url": f"https://raw.githubusercontent.com/{repo}/media/{fname}",
+        "drive_file_id": drive_file["id"] if drive_file else None,
         "caption": caption + "\n\n.\n.\n" + " ".join(tags),
     }
     os.makedirs(os.path.dirname(NEXT), exist_ok=True)
@@ -270,14 +284,13 @@ def publish():
         return
     ig = os.environ["IG_USER_ID"]
     reel = post["media_type"] == "REELS"
-    # raw.githubusercontent can lag a few seconds after a force-push
     for _ in range(12):
         try:
             check = requests.get(post["media_url"], headers={"Range": "bytes=0-0"}, timeout=20, stream=True)
-            if check.ok:
-                check.close()
-                break
+            ok = check.ok
             check.close()
+            if ok:
+                break
         except Exception:
             pass
         time.sleep(10)
@@ -308,8 +321,5 @@ def publish():
     })
     with open(LOG, "w", encoding="utf-8") as f:
         json.dump(log, f, indent=2)
+    move_drive_file(post.get("drive_file_id"))
     print("Published:", media_id)
-
-
-if __name__ == "__main__":
-    {"prepare": prepare, "publish": publish}[sys.argv[1]]()
