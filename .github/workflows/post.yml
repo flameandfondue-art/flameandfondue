@@ -28,13 +28,29 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install -r requirements.txt
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install -r requirements.txt
       - run: python agent/post.py prepare
-      - name: Commit image so Instagram can fetch it
+      - name: Keep a copy of the reel to preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-preview
+          path: out/media/
+          retention-days: 3
+      - name: Host media on a separate branch (keeps main small)
+        if: env.DRY_RUN == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -e
+          rm -rf /tmp/media && mkdir /tmp/media && cp -r out/media/. /tmp/media/
+          cd /tmp/media
+          git init -q -b media
           git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
-          git add images && git commit -m "Add post image" || echo "nothing to commit"
-          git push
+          git add -A && git commit -qm "media"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
       - run: python agent/post.py publish
       - name: Save post log
         if: env.DRY_RUN == '0'
