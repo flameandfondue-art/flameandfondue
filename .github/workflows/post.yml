@@ -1,0 +1,43 @@
+name: Instagram posts
+
+on:
+  schedule:
+    - cron: "0 7 * * *"    # 12:30 PM IST
+    - cron: "0 14 * * *"   # 7:30 PM IST
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (do not publish)"
+        default: "true"
+
+permissions:
+  contents: write
+
+concurrency: instagram-post
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    env:
+      CATALOG_CSV_URL: ${{ secrets.CATALOG_CSV_URL }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+      IG_USER_ID: ${{ secrets.IG_USER_ID }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+      - run: python agent/post.py prepare
+      - name: Commit image so Instagram can fetch it
+        run: |
+          git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
+          git add images && git commit -m "Add post image" || echo "nothing to commit"
+          git push
+      - run: python agent/post.py publish
+      - name: Save post log
+        if: env.DRY_RUN == '0'
+        run: |
+          git add posted_log.json && git commit -m "Update post log" || echo "nothing to commit"
+          git pull --rebase && git push
