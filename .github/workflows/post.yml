@@ -27,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
+        with:
+          python-version: "3.12"
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
@@ -45,7 +46,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          rm -rf /tmp/media && mkdir /tmp/media && cp -r out/media/. /tmp/media/
+          rm -rf /tmp/media && mkdir -p /tmp/media && cp -r out/media/. /tmp/media/
           cd /tmp/media
           git init -q -b media
           git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
@@ -54,6 +55,17 @@ jobs:
       - run: python agent/post.py publish
       - name: Save post log
         if: env.DRY_RUN == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git add posted_log.json && git commit -m "Update post log" || echo "nothing to commit"
-          git pull --rebase && git push
+          set -e
+          git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
+          git add posted_log.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update post log"
+            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+            git pull --rebase --autostash origin main
+            git push origin main
+          else
+            echo "nothing to commit"
+          fi
