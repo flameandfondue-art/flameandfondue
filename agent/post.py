@@ -1,13 +1,15 @@
 """Flame and Fondue Instagram agent.
 
-Usage:
-  python agent/post.py prepare   # pick product, write caption, render image -> out/next.json
+Usage (POST_FORMAT=reel by default, image for static cards):
+  python agent/post.py prepare   # pick product, write caption, build reel/image -> out/next.json
   python agent/post.py publish   # publish out/next.json to Instagram, append to posted_log.json
 Set DRY_RUN=1 to skip real publishing.
 """
 import csv, io, json, os, random, re, sys, time, datetime
 import requests
+from PIL import Image
 from cards import make_card
+from reel import build_reel
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = os.path.join(ROOT, "posted_log.json")
@@ -49,16 +51,19 @@ def load_catalog():
         if not name:
             continue
         active = pick(row, "active", "available", "visible", "show").lower()
-        if active in ("false", "no", "0", "hidden"):
+        if active in ("false", "no", "0", "hidden") or pick(row, "in_stock").lower() == "false":
             continue
-        price = pick(row, "price", "price_inr", "mrp")
+        price = pick(row, "price_inr", "price", "mrp")
         if price and re.fullmatch(r"[\d,.]+", price):
             price = "₹" + price
+        included = [x.split(":")[0].strip() for x in pick(row, "included_skus").split(",") if x.strip()]
         items.append({
-            "sku": pick(row, "sku", "id") or name,
+            "sku": pick(row, "sku_id", "sku", "id") or name,
             "name": name,
             "price": price,
-            "desc": pick(row, "description", "notes", "scent", "tagline"),
+            "desc": pick(row, "tagline", "description", "notes", "scent"),
+            "image_url": pick(row, "image_url"),
+            "included": included,
         })
     if not items:
         sys.exit("No products found in catalog CSV (check column names: name, price, sku).")
@@ -124,20 +129,57 @@ Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 10 to 12 relevant
         return template_caption(p, n)
 
 
+def fetch_photo(url):
+    if not url:
+        return None
+    try:
+        r = requests.get(url, timeout=30)
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content))
+        if img.mode in ("RGBA", "LA", "P"):
+            img = img.convert("RGBA")
+            base = Image.new("RGB", img.size, (250, 246, 240))
+            base.paste(img, mask=img.split()[-1])
+            return base
+        return img.convert("RGB")
+    except Exception as e:
+        print("Could not fetch photo", url, e)
+        return None
+
+
 def prepare():
     log = load_log()
-    p = choose(load_catalog(), log)
+    items = load_catalog()
+    p = choose(items, log)
+    by_sku = {i["sku"]: i for i in items}
     angle = ANGLES[len(log) % len(ANGLES)]
     caption, tags = write_caption(p, angle, len(log))
     today = datetime.date.today().isoformat()
-    fname = f"{today}-{len(log)+1:04d}.jpg"
-    make_card(os.path.join(ROOT, "images", fname), p["name"], p["price"], TAGLINE, dark=(len(log) % 2 == 1))
+    base = f"{today}-{len(log)+1:04d}"
     repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
-    branch = os.environ.get("GITHUB_REF_NAME", "main")
-    os.makedirs(os.path.dirname(NEXT), exist_ok=True)
+    media_dir = os.path.join(ROOT, "out", "media")
+    os.makedirs(media_dir, exist_ok=True)
+    media_type, fname = "IMAGE", base + ".jpg"
+
+    if os.environ.get("POST_FORMAT", "reel") == "reel":
+        try:
+            scenes = [{"photo": fetch_photo(p["image_url"]), "title": p["name"], "sub": p["price"]}]
+            for sku in dict.fromkeys(p["included"]):
+                inc = by_sku.get(sku)
+                if inc and sku != p["sku"] and len(scenes) < 4:
+                    scenes.append({"photo": fetch_photo(inc["image_url"]), "title": inc["name"], "sub": inc["desc"][:44]})
+            fname = base + ".mp4"
+            build_reel(os.path.join(media_dir, fname), scenes, TAGLINE, os.path.join(ROOT, "assets", "music"))
+            media_type = "REELS"
+        except Exception as e:
+            print("Reel build failed, falling back to image card:", e)
+            fname = base + ".jpg"
+    if media_type == "IMAGE":
+        make_card(os.path.join(media_dir, fname), p["name"], p["price"], TAGLINE, dark=(len(log) % 2 == 1))
+
     json.dump({
-        "sku": p["sku"], "name": p["name"], "date": today,
-        "image_url": f"https://raw.githubusercontent.com/{repo}/{branch}/images/{fname}",
+        "sku": p["sku"], "name": p["name"], "date": today, "media_type": media_type,
+        "media_url": f"https://raw.githubusercontent.com/{repo}/media/{fname}",
         "caption": caption + "\n\n.\n.\n" + " ".join(tags),
     }, open(NEXT, "w"), ensure_ascii=False, indent=2)
     print(open(NEXT).read())
@@ -157,19 +199,24 @@ def publish():
     if os.environ.get("DRY_RUN") == "1":
         print("DRY RUN - not publishing."); return
     ig = os.environ["IG_USER_ID"]
+    reel = post["media_type"] == "REELS"
     # raw.githubusercontent can lag a few seconds after a push
-    for _ in range(6):
-        if requests.head(post["image_url"], timeout=20).ok:
+    for _ in range(12):
+        if requests.head(post["media_url"], timeout=20).ok:
             break
         time.sleep(10)
-    c = graph("POST", f"{ig}/media", image_url=post["image_url"], caption=post["caption"])["id"]
-    for _ in range(12):
+    if reel:
+        c = graph("POST", f"{ig}/media", media_type="REELS", video_url=post["media_url"],
+                  caption=post["caption"], share_to_feed="true")["id"]
+    else:
+        c = graph("POST", f"{ig}/media", image_url=post["media_url"], caption=post["caption"])["id"]
+    for _ in range(60 if reel else 12):
         status = graph("GET", c, fields="status_code").get("status_code")
         if status == "FINISHED":
             break
-        if status == "ERROR":
-            sys.exit("Media container failed processing.")
-        time.sleep(5)
+        if status in ("ERROR", "EXPIRED"):
+            sys.exit(f"Media container failed: {status}")
+        time.sleep(8)
     media_id = graph("POST", f"{ig}/media_publish", creation_id=c)["id"]
     log = load_log()
     log.append({"sku": post["sku"], "date": post["date"], "media_id": media_id,
