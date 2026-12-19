@@ -84,37 +84,56 @@ def run(cmd):
 
 def build_reel(out_path, scenes, tagline, music_dir=None):
     """scenes: list of {"photo": PIL.Image|None, "title": str, "sub": str}"""
-    tmp = tempfile.mkdtemp()
-    secs = 6.0 if len(scenes) == 1 else 3.5
-    clips = []
-    for i, sc in enumerate(scenes):
-        bg, ov = os.path.join(tmp, f"bg{i}.jpg"), os.path.join(tmp, f"ov{i}.png")
-        background(sc["photo"]).save(bg, quality=95)
-        overlay(sc["title"], sc.get("sub", ""), sc["photo"] is not None).save(ov)
-        frames = int(secs * 30)
-        clip = os.path.join(tmp, f"clip{i}.mp4")
-        run(["ffmpeg", "-y", "-loglevel", "error", "-i", bg, "-loop", "1", "-framerate", "30", "-i", ov,
-             "-filter_complex",
-             f"[0:v]scale=2160:3840,zoompan=z='min(zoom+0.0006,1.09)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-             f":d={frames}:s={W}x{H}:fps=30[bg];[bg][1:v]overlay=0:0:shortest=1,format=yuv420p,"
-             f"fade=t=in:st=0:d=0.4,fade=t=out:st={secs-0.4}:d=0.4[v]",
-             "-map", "[v]", "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", clip])
-        clips.append(clip)
+    out_abs = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
 
-    end_img, end_clip = os.path.join(tmp, "end.jpg"), os.path.join(tmp, "end.mp4")
-    end_card(tagline).save(end_img, quality=95)
-    run(["ffmpeg", "-y", "-loglevel", "error", "-loop", "1", "-t", "2.5", "-framerate", "30", "-i", end_img,
-         "-vf", "fade=t=in:st=0:d=0.4,format=yuv420p", "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
-         "-crf", "20", end_clip])
-    clips.append(end_clip)
+    with tempfile.TemporaryDirectory() as tmp:
+        secs = 6.0 if len(scenes) == 1 else 3.5
+        clips = []
+        for i, sc in enumerate(scenes):
+            photo = sc["photo"].convert("RGB") if sc.get("photo") is not None else None
+            bg = os.path.join(tmp, f"bg{i}.jpg")
+            ov = os.path.join(tmp, f"ov{i}.png")
+            background(photo).save(bg, quality=95)
+            overlay(sc["title"], sc.get("sub", ""), photo is not None).save(ov)
+            frames = int(secs * 30)
+            clip = os.path.join(tmp, f"clip{i}.mp4")
+            run([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", bg, "-loop", "1", "-framerate", "30", "-i", ov,
+                "-filter_complex",
+                f"[0:v]scale=2160:3840,zoompan=z='min(zoom+0.0006,1.09)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                f":d={frames}:s={W}x{H}:fps=30[bg];[bg][1:v]overlay=0:0:shortest=1,format=yuv420p,"
+                f"fade=t=in:st=0:d=0.4,fade=t=out:st={secs-0.4}:d=0.4[v]",
+                "-map", "[v]", "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", clip,
+            ])
+            clips.append(clip)
 
-    lst = os.path.join(tmp, "list.txt")
-    open(lst, "w").write("".join(f"file '{c}'\n" for c in clips))
+        end_img = os.path.join(tmp, "end.jpg")
+        end_clip = os.path.join(tmp, "end.mp4")
+        end_card(tagline).save(end_img, quality=95)
+        run([
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-loop", "1", "-t", "2.5", "-framerate", "30", "-i", end_img,
+            "-vf", "fade=t=in:st=0:d=0.4,format=yuv420p",
+            "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", end_clip,
+        ])
+        clips.append(end_clip)
 
-    tracks = glob.glob(os.path.join(music_dir, "*.mp3")) if music_dir else []
-    audio = ["-stream_loop", "-1", "-i", random.choice(tracks)] if tracks else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst, *audio,
-         "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest",
-         "-movflags", "+faststart", out_path])
+        lst = os.path.join(tmp, "list.txt")
+        with open(lst, "w") as f:
+            f.writelines(f"file '{c}'\n" for c in clips)
+
+        tracks = glob.glob(os.path.join(music_dir, "*.mp3")) if music_dir else []
+        audio = (
+            ["-stream_loop", "-1", "-i", random.choice(tracks)]
+            if tracks
+            else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+        )
+        run([
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", lst, *audio,
+            "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+            "-shortest", "-movflags", "+faststart", out_abs,
+        ])
     return out_path
