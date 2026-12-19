@@ -31,7 +31,10 @@ ANGLES = [
 
 
 def load_log():
-    return json.load(open(LOG)) if os.path.exists(LOG) else []
+    if os.path.exists(LOG):
+        with open(LOG, encoding="utf-8") as f:
+            return json.load(f)
+    return []
 
 
 def pick(row, *names):
@@ -85,9 +88,11 @@ TEMPLATES = [
     "Cozy nights call for {name}. {price}Tap the link in bio to pre-order on WhatsApp.",
     "Warmth you can taste: meet {name}. {price}Pre-order today, link in bio.",
 ]
-TAG_POOL = ["#candlelover", "#cozyvibes", "#homedecor", "#handmadecandles", "#scentedcandles", "#candlegift",
-            "#giftsforher", "#hyderabad", "#smallbusinessindia", "#shopsmall", "#aromatherapy", "#cozyhome",
-            "#dessertcandles", "#candlebusiness", "#madeinindia"]
+TAG_POOL = [
+    "#candlelover", "#cozyvibes", "#homedecor", "#handmadecandles", "#scentedcandles", "#candlegift",
+    "#giftsforher", "#hyderabad", "#smallbusinessindia", "#shopsmall", "#aromatherapy", "#cozyhome",
+    "#dessertcandles", "#candlebusiness", "#madeinindia",
+]
 
 
 def template_caption(p, n):
@@ -167,7 +172,11 @@ def prepare():
             for sku in dict.fromkeys(p["included"]):
                 inc = by_sku.get(sku)
                 if inc and sku != p["sku"] and len(scenes) < 4:
-                    scenes.append({"photo": fetch_photo(inc["image_url"]), "title": inc["name"], "sub": inc["desc"][:44]})
+                    scenes.append({
+                        "photo": fetch_photo(inc["image_url"]),
+                        "title": inc["name"],
+                        "sub": (inc["desc"] or "")[:44],
+                    })
             fname = base + ".mp4"
             build_reel(os.path.join(media_dir, fname), scenes, TAGLINE, os.path.join(ROOT, "assets", "music"))
             media_type = "REELS"
@@ -177,37 +186,61 @@ def prepare():
     if media_type == "IMAGE":
         make_card(os.path.join(media_dir, fname), p["name"], p["price"], TAGLINE, dark=(len(log) % 2 == 1))
 
-    json.dump({
-        "sku": p["sku"], "name": p["name"], "date": today, "media_type": media_type,
+    payload = {
+        "sku": p["sku"],
+        "name": p["name"],
+        "date": today,
+        "media_type": media_type,
         "media_url": f"https://raw.githubusercontent.com/{repo}/media/{fname}",
         "caption": caption + "\n\n.\n.\n" + " ".join(tags),
-    }, open(NEXT, "w"), ensure_ascii=False, indent=2)
-    print(open(NEXT).read())
+    }
+    os.makedirs(os.path.dirname(NEXT), exist_ok=True)
+    with open(NEXT, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def graph(method, path, **params):
     params["access_token"] = os.environ["IG_ACCESS_TOKEN"]
-    r = requests.request(method, f"{GRAPH}/{path}", data=params if method == "POST" else None,
-                         params=params if method == "GET" else None, timeout=60)
+    r = requests.request(
+        method,
+        f"{GRAPH}/{path}",
+        data=params if method == "POST" else None,
+        params=params if method == "GET" else None,
+        timeout=60,
+    )
     if not r.ok:
         sys.exit(f"Instagram API error {r.status_code}: {r.text}")
     return r.json()
 
 
 def publish():
-    post = json.load(open(NEXT))
+    with open(NEXT, encoding="utf-8") as f:
+        post = json.load(f)
     if os.environ.get("DRY_RUN") == "1":
-        print("DRY RUN - not publishing."); return
+        print("DRY RUN - not publishing.")
+        return
     ig = os.environ["IG_USER_ID"]
     reel = post["media_type"] == "REELS"
-    # raw.githubusercontent can lag a few seconds after a push
+    # raw.githubusercontent can lag a few seconds after a force-push
     for _ in range(12):
-        if requests.head(post["media_url"], timeout=20).ok:
-            break
+        try:
+            check = requests.get(post["media_url"], headers={"Range": "bytes=0-0"}, timeout=20, stream=True)
+            if check.ok:
+                check.close()
+                break
+            check.close()
+        except Exception:
+            pass
         time.sleep(10)
     if reel:
-        c = graph("POST", f"{ig}/media", media_type="REELS", video_url=post["media_url"],
-                  caption=post["caption"], share_to_feed="true")["id"]
+        c = graph(
+            "POST", f"{ig}/media",
+            media_type="REELS",
+            video_url=post["media_url"],
+            caption=post["caption"],
+            share_to_feed="true",
+        )["id"]
     else:
         c = graph("POST", f"{ig}/media", image_url=post["media_url"], caption=post["caption"])["id"]
     for _ in range(60 if reel else 12):
@@ -219,9 +252,14 @@ def publish():
         time.sleep(8)
     media_id = graph("POST", f"{ig}/media_publish", creation_id=c)["id"]
     log = load_log()
-    log.append({"sku": post["sku"], "date": post["date"], "media_id": media_id,
-                "posted_at": datetime.datetime.utcnow().isoformat() + "Z"})
-    json.dump(log, open(LOG, "w"), indent=2)
+    log.append({
+        "sku": post["sku"],
+        "date": post["date"],
+        "media_id": media_id,
+        "posted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    })
+    with open(LOG, "w", encoding="utf-8") as f:
+        json.dump(log, f, indent=2)
     print("Published:", media_id)
 
 
