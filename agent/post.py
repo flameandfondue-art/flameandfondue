@@ -5,12 +5,60 @@ Usage (POST_FORMAT=reel by default, image for static cards):
   python agent/post.py publish   # publish out/next.json to Instagram, append to posted_log.json
 Set DRY_RUN=1 to skip real publishing.
 """
+
 import csv, io, json, os, random, re, sys, time, datetime
 import requests
 from PIL import Image
 from cards import make_card
 from reel import build_reel
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
 
+DRIVE_TO_POST = os.environ.get("GDRIVE_TO_POST_FOLDER_ID", "")
+DRIVE_POSTED = os.environ.get("GDRIVE_POSTED_FOLDER_ID", "")
+
+
+def drive_service():
+    raw = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON", "")
+    if not raw or not DRIVE_TO_POST:
+        return None
+    creds = service_account.Credentials.from_service_account_info(
+        json.loads(raw),
+        scopes=["https://www.googleapis.com/auth/drive"],
+    )
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def fetch_drive_reel(dest_path):
+    svc = drive_service()
+    if not svc:
+        return None
+    q = f"'{DRIVE_TO_POST}' in parents and mimeType='video/mp4' and trashed=false"
+    files = svc.files().list(q=q, pageSize=1, orderBy="createdTime", fields="files(id,name)").execute().get("files", [])
+    if not files:
+        return None
+    f = files[0]
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    req = svc.files().get_media(fileId=f["id"])
+    with io.FileIO(dest_path, "wb") as fh:
+        dl = MediaIoBaseDownload(fh, req)
+        done = False
+        while not done:
+            _, done = dl.next_chunk()
+    return {"id": f["id"], "name": f["name"]}
+
+
+def move_drive_file(file_id):
+    svc = drive_service()
+    if not svc or not file_id or not DRIVE_POSTED:
+        return
+    svc.files().update(
+        fileId=file_id,
+        addParents=DRIVE_POSTED,
+        removeParents=DRIVE_TO_POST,
+        fields="id,parents",
+    ).execute()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = os.path.join(ROOT, "posted_log.json")
 NEXT = os.path.join(ROOT, "out", "next.json")
