@@ -17,7 +17,6 @@ GRAPH = "https://graph.facebook.com/v21.0"
 BRAND = os.environ.get("BRAND_NAME", "Flame and Fondue")
 TAGLINE = os.environ.get("TAGLINE", "Warmth you can taste")
 SITE = os.environ.get("SITE_URL", "https://flameandfondue.web.app")
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 CORE_TAGS = ["#flameandfondue", "#gourmetcandles", "#candlesofinstagram", "#homefragrance", "#giftideas"]
 
 ANGLES = [
@@ -74,7 +73,29 @@ def choose(items, log):
     return items[0]
 
 
-def write_caption(p, angle):
+TEMPLATES = [
+    "{name} is here to turn any evening into something warm and special. {price}Pre-order yours on WhatsApp, link in bio.",
+    "Light it, breathe in, slow down. {name} brings dessert-inspired warmth to your space. {price}Pre-order via the link in bio.",
+    "Looking for a gift that feels thoughtful? {name} comes with a personal Gifting Note option. {price}Pre-order on WhatsApp, link in bio.",
+    "Cozy nights call for {name}. {price}Tap the link in bio to pre-order on WhatsApp.",
+    "Warmth you can taste: meet {name}. {price}Pre-order today, link in bio.",
+]
+TAG_POOL = ["#candlelover", "#cozyvibes", "#homedecor", "#handmadecandles", "#scentedcandles", "#candlegift",
+            "#giftsforher", "#hyderabad", "#smallbusinessindia", "#shopsmall", "#aromatherapy", "#cozyhome",
+            "#dessertcandles", "#candlebusiness", "#madeinindia"]
+
+
+def template_caption(p, n):
+    price = f"Just {p['price']}. " if p["price"] else ""
+    caption = TEMPLATES[n % len(TEMPLATES)].format(name=p["name"], price=price)
+    rng = random.Random(n)
+    return caption, CORE_TAGS + rng.sample(TAG_POOL, 10)
+
+
+def write_caption(p, angle, n=0):
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        return template_caption(p, n)
     prompt = f"""You write Instagram posts for {BRAND}, a gourmet candle brand. Tagline: "{TAGLINE}". Site: {SITE}.
 Product: {p['name']} {('- ' + p['price']) if p['price'] else ''} {('- ' + p['desc']) if p['desc'] else ''}
 Angle: {angle}
@@ -82,28 +103,32 @@ Angle: {angle}
 Rules: warm, sensory, concise (40-80 words), 1-2 emojis max. Orders are pre-orders via WhatsApp; end with a call to action pointing to the link in bio.
 Never state stock counts, never invent discounts or health claims, only use the price given.
 Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 10 to 12 relevant tags, mix broad and niche, no spaces in tags]}}"""
-    r = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": MODEL, "max_tokens": 700, "messages": [{"role": "user", "content": prompt}]},
-        timeout=60,
-    )
-    r.raise_for_status()
-    text = "".join(b.get("text", "") for b in r.json()["content"])
-    data = json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip())
-    tags = []
-    for t in CORE_TAGS + data.get("hashtags", []):
-        t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"))
-        if len(t) > 1 and t.lower() not in [x.lower() for x in tags]:
-            tags.append(t)
-    return data["caption"].strip(), tags[:20]
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{os.environ.get('GEMINI_MODEL', 'gemini-flash-latest')}:generateContent",
+            headers={"x-goog-api-key": key, "content-type": "application/json"},
+            json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}},
+            timeout=60,
+        )
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        data = json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip())
+        tags = []
+        for t in CORE_TAGS + data.get("hashtags", []):
+            t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"))
+            if len(t) > 1 and t.lower() not in [x.lower() for x in tags]:
+                tags.append(t)
+        return data["caption"].strip(), tags[:20]
+    except Exception as e:
+        print("Gemini failed, using template caption:", e)
+        return template_caption(p, n)
 
 
 def prepare():
     log = load_log()
     p = choose(load_catalog(), log)
     angle = ANGLES[len(log) % len(ANGLES)]
-    caption, tags = write_caption(p, angle)
+    caption, tags = write_caption(p, angle, len(log))
     today = datetime.date.today().isoformat()
     fname = f"{today}-{len(log)+1:04d}.jpg"
     make_card(os.path.join(ROOT, "images", fname), p["name"], p["price"], TAGLINE, dark=(len(log) % 2 == 1))
