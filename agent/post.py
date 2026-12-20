@@ -1,22 +1,86 @@
 """Flame and Fondue Instagram agent.
 
-Usage (POST_FORMAT=reel by default, image for static cards):
-  python agent/post.py prepare   # pick product, write caption, build reel/image -> out/next.json
+Usage:
+  python agent/post.py prepare   # check Google Drive for .mp4; skip if empty; write out/next.json
   python agent/post.py publish   # publish out/next.json to Instagram, append to posted_log.json
 Set DRY_RUN=1 to skip real publishing.
 """
 
 import csv, io, json, os, random, re, sys, time, datetime
+from urllib.parse import quote_plus
 import requests
-from PIL import Image
-from cards import make_card
-from reel import build_reel
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
 DRIVE_TO_POST = os.environ.get("GDRIVE_TO_POST_FOLDER_ID", "")
 DRIVE_POSTED = os.environ.get("GDRIVE_POSTED_FOLDER_ID", "")
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG = os.path.join(ROOT, "posted_log.json")
+NEXT = os.path.join(ROOT, "out", "next.json")
+GRAPH = "https://graph.facebook.com/v21.0"
+
+BRAND = os.environ.get("BRAND_NAME", "Flame and Fondue")
+TAGLINE = os.environ.get("TAGLINE", "Warmth you can taste")
+SITE = os.environ.get("SITE_URL", "https://flameandfondue.web.app").rstrip("/")
+
+# Strictly edible gourmet candles (except the wick). No soy / scented tags.
+CORE_TAGS = [
+    "#flameandfondue",
+    "#ediblecandles",
+    "#gourmetcandles",
+    "#christmas",
+    "#newyear",
+    "#valentinesday",
+    "#corporategifts",
+    "#romanticdates",
+    "#houseparties",
+]
+
+TAG_POOL = [
+    "#dessertcandles",
+    "#edibleart",
+    "#christmasgifts",
+    "#newyearparty",
+    "#valentinegifts",
+    "#datenightideas",
+    "#corporatehampers",
+    "#housepartyideas",
+    "#giftideas",
+    "#giftsforher",
+    "#giftsforhim",
+    "#hyderabad",
+    "#smallbusinessindia",
+    "#shopsmall",
+    "#madeinindia",
+]
+
+BANNED_TAG_WORDS = (
+    "scented",
+    "soy",
+    "beeswax",
+    "paraffin",
+    "aromatherapy",
+    "homefragrance",
+    "fragrance",
+    "perfume",
+)
+
+ANGLES = [
+    "edible experience: highlight that every part is edible except the wick — rich, dessert-inspired indulgence",
+    "gifting: thoughtful edible gift for Christmas, New Year, Valentine's Day, or corporate gifting (mention the Gifting Note option)",
+    "date night / house party: a cozy, memorable centerpiece for romantic dates and house parties",
+    "pack of 6 / variety: invite people to try all flavors together",
+    "pre-order nudge: warm, low-pressure call to order directly from the website cart link",
+]
+
+TEMPLATES = [
+    "{name} is a gourmet edible candle — completely edible except the wick. {price}Add it straight to your cart: {cart_url}",
+    "Light it, enjoy the moment, then eat it! {name} is purely edible (only the wick isn't). {price}Order from our cart here: {cart_url}",
+    "Looking for a unique gift for Christmas, New Year, Valentine's, or corporate gifting? {name} is 100% edible except the wick. {price}Add to cart: {cart_url}",
+    "Romantic dates and house parties just got sweeter with {name} — an edible gourmet treat (except the wick). {price}Shop directly: {cart_url}",
+]
 
 
 def drive_service():
@@ -35,7 +99,9 @@ def fetch_drive_reel(dest_path):
     if not svc:
         return None
     q = f"'{DRIVE_TO_POST}' in parents and mimeType='video/mp4' and trashed=false"
-    files = svc.files().list(q=q, pageSize=1, orderBy="createdTime", fields="files(id,name)").execute().get("files", [])
+    files = svc.files().list(
+        q=q, pageSize=1, orderBy="createdTime", fields="files(id,name)"
+    ).execute().get("files", [])
     if not files:
         return None
     f = files[0]
@@ -61,25 +127,6 @@ def move_drive_file(file_id):
     ).execute()
 
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOG = os.path.join(ROOT, "posted_log.json")
-NEXT = os.path.join(ROOT, "out", "next.json")
-GRAPH = "https://graph.facebook.com/v21.0"
-
-BRAND = os.environ.get("BRAND_NAME", "Flame and Fondue")
-TAGLINE = os.environ.get("TAGLINE", "Warmth you can taste")
-SITE = os.environ.get("SITE_URL", "https://flameandfondue.web.app")
-CORE_TAGS = ["#flameandfondue", "#gourmetcandles", "#candlesofinstagram", "#homefragrance", "#giftideas"]
-
-ANGLES = [
-    "product spotlight: describe the mood and scent experience",
-    "gifting: why this candle makes a thoughtful gift, mention the Gifting Note option",
-    "cozy evening ritual: a short relatable scene featuring this candle",
-    "pack of 6 / variety: invite people to try several scents (only if relevant, otherwise spotlight)",
-    "pre-order nudge: warm, low-pressure call to pre-order on WhatsApp",
-]
-
-
 def load_log():
     if os.path.exists(LOG):
         with open(LOG, encoding="utf-8") as f:
@@ -93,6 +140,11 @@ def pick(row, *names):
         if low.get(n):
             return low[n]
     return ""
+
+
+def cart_url_for(p):
+    # Direct website cart link for this product
+    return p.get("cart_url") or f"{SITE}/?sku={quote_plus(p['sku'])}"
 
 
 def load_catalog():
@@ -109,14 +161,12 @@ def load_catalog():
         price = pick(row, "price_inr", "price", "mrp")
         if price and re.fullmatch(r"[\d,.]+", price):
             price = "₹" + price
-        included = [x.split(":")[0].strip() for x in pick(row, "included_skus").split(",") if x.strip()]
         items.append({
             "sku": pick(row, "sku_id", "sku", "id") or name,
             "name": name,
             "price": price,
-            "desc": pick(row, "tagline", "description", "notes", "scent"),
-            "image_url": pick(row, "image_url"),
-            "included": included,
+            "desc": pick(row, "tagline", "description", "notes"),
+            "cart_url": pick(row, "cart_url", "product_url", "url"),
         })
     if not items:
         sys.exit("No products found in catalog CSV (check column names: name, price, sku).")
@@ -131,38 +181,47 @@ def choose(items, log):
     return items[0]
 
 
-TEMPLATES = [
-    "{name} is here to turn any evening into something warm and special. {price}Pre-order yours on WhatsApp, link in bio.",
-    "Light it, breathe in, slow down. {name} brings dessert-inspired warmth to your space. {price}Pre-order via the link in bio.",
-    "Looking for a gift that feels thoughtful? {name} comes with a personal Gifting Note option. {price}Pre-order on WhatsApp, link in bio.",
-    "Cozy nights call for {name}. {price}Tap the link in bio to pre-order on WhatsApp.",
-    "Warmth you can taste: meet {name}. {price}Pre-order today, link in bio.",
-]
-TAG_POOL = [
-    "#candlelover", "#cozyvibes", "#homedecor", "#handmadecandles", "#scentedcandles", "#candlegift",
-    "#giftsforher", "#hyderabad", "#smallbusinessindia", "#shopsmall", "#aromatherapy", "#cozyhome",
-    "#dessertcandles", "#candlebusiness", "#madeinindia",
-]
+def clean_tags(raw_tags):
+    tags = []
+    for t in CORE_TAGS + list(raw_tags or []):
+        t = "#" + re.sub(r"[^\w]", "", str(t).lstrip("#"))
+        low = t.lower()
+        if len(t) <= 1:
+            continue
+        if any(b in low for b in BANNED_TAG_WORDS):
+            continue
+        if low not in [x.lower() for x in tags]:
+            tags.append(t)
+    return tags[:22]
 
 
 def template_caption(p, n):
     price = f"Just {p['price']}. " if p["price"] else ""
-    caption = TEMPLATES[n % len(TEMPLATES)].format(name=p["name"], price=price)
+    url = cart_url_for(p)
+    caption = TEMPLATES[n % len(TEMPLATES)].format(name=p["name"], price=price, cart_url=url)
     rng = random.Random(n)
-    return caption, CORE_TAGS + rng.sample(TAG_POOL, 10)
+    return caption, clean_tags(rng.sample(TAG_POOL, 6))
 
 
 def write_caption(p, angle, n=0):
     key = os.environ.get("GEMINI_API_KEY")
+    url = cart_url_for(p)
     if not key:
         return template_caption(p, n)
-    prompt = f"""You write Instagram posts for {BRAND}, a gourmet candle brand. Tagline: "{TAGLINE}". Site: {SITE}.
+    prompt = f"""You write Instagram Reels captions for {BRAND}. Tagline: "{TAGLINE}".
 Product: {p['name']} {('- ' + p['price']) if p['price'] else ''} {('- ' + p['desc']) if p['desc'] else ''}
+Direct cart link: {url}
 Angle: {angle}
 
-Rules: warm, sensory, concise (40-80 words), 1-2 emojis max. Orders are pre-orders via WhatsApp; end with a call to action pointing to the link in bio.
-Never state stock counts, never invent discounts or health claims, only use the price given.
-Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 10 to 12 relevant tags, mix broad and niche, no spaces in tags]}}"""
+CRITICAL PRODUCT FACTS:
+- These are 100% EDIBLE gourmet candles. Everything is edible EXCEPT the wick.
+- They are NOT soy candles and NOT scented candles.
+- NEVER use the words: soy, scented, fragrance, aromatherapy, beeswax, paraffin.
+
+Rules: warm, appetizing, concise (40-80 words), 1-2 emojis max.
+Include the exact direct cart link ({url}) in the caption so viewers can add the product to their cart.
+Do not invent discounts, stock counts, or health claims. Only use the price given.
+Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 6 to 8 relevant tags focusing on edible treats, Christmas, New Year, Valentine's Day, corporate gifts, romantic dates, and house parties]}}"""
     try:
         r = requests.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{os.environ.get('GEMINI_MODEL', 'gemini-flash-latest')}:generateContent",
@@ -173,92 +232,52 @@ Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 10 to 12 relevant
         r.raise_for_status()
         text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
         data = json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip())
-        tags = []
-        for t in CORE_TAGS + data.get("hashtags", []):
-            t = "#" + re.sub(r"[^\w]", "", t.lstrip("#"))
-            if len(t) > 1 and t.lower() not in [x.lower() for x in tags]:
-                tags.append(t)
-        return data["caption"].strip(), tags[:20]
+        caption = data["caption"].strip()
+        if url not in caption:
+            caption += f"\n\nAdd to cart: {url}"
+        return caption, clean_tags(data.get("hashtags", []))
     except Exception as e:
         print("Gemini failed, using template caption:", e)
         return template_caption(p, n)
 
 
-def fetch_photo(url):
-    if not url:
-        return None
-    try:
-        r = requests.get(url, timeout=30)
-        r.raise_for_status()
-        img = Image.open(io.BytesIO(r.content))
-        if img.mode in ("RGBA", "LA", "P"):
-            img = img.convert("RGBA")
-            base = Image.new("RGB", img.size, (250, 246, 240))
-            base.paste(img, mask=img.split()[-1])
-            return base
-        return img.convert("RGB")
-    except Exception as e:
-        print("Could not fetch photo", url, e)
-        return None
-
-
 def prepare():
+    os.makedirs(os.path.dirname(NEXT), exist_ok=True)
     log = load_log()
-    items = load_catalog()
-    p = choose(items, log)
-    by_sku = {i["sku"]: i for i in items}
-    angle = ANGLES[len(log) % len(ANGLES)]
     today = datetime.date.today().isoformat()
     base = f"{today}-{len(log)+1:04d}"
     repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
     media_dir = os.path.join(ROOT, "out", "media")
     os.makedirs(media_dir, exist_ok=True)
 
-    media_type, fname = "IMAGE", base + ".jpg"
-    drive_file = None
-    caption_hint = p["name"]
+    fname = base + ".mp4"
+    mp4_path = os.path.join(media_dir, fname)
+    drive_file = fetch_drive_reel(mp4_path)
 
-    if os.environ.get("POST_FORMAT", "reel") == "reel":
-        mp4_path = os.path.join(media_dir, base + ".mp4")
-        drive_file = fetch_drive_reel(mp4_path)
-        if drive_file:
-            fname = base + ".mp4"
-            media_type = "REELS"
-            caption_hint = f"{p['name']} (video file: {drive_file['name']})"
-        else:
-            try:
-                scenes = [{"photo": fetch_photo(p["image_url"]), "title": p["name"], "sub": p["price"]}]
-                for sku in dict.fromkeys(p["included"]):
-                    inc = by_sku.get(sku)
-                    if inc and sku != p["sku"] and len(scenes) < 4:
-                        scenes.append({
-                            "photo": fetch_photo(inc["image_url"]),
-                            "title": inc["name"],
-                            "sub": (inc["desc"] or "")[:44],
-                        })
-                fname = base + ".mp4"
-                build_reel(mp4_path, scenes, TAGLINE, os.path.join(ROOT, "assets", "music"))
-                media_type = "REELS"
-            except Exception as e:
-                print("Reel build failed, falling back to image card:", e)
-                fname = base + ".jpg"
+    # Only post when there is an .mp4 in the Google Drive to-post folder
+    if not drive_file:
+        payload = {"skip": True, "reason": "No .mp4 found in Google Drive to-post folder."}
+        with open(NEXT, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        print(json.dumps(payload, indent=2))
+        return
 
-    if media_type == "IMAGE":
-        make_card(os.path.join(media_dir, fname), p["name"], p["price"], TAGLINE, dark=(len(log) % 2 == 1))
-
-    # Optional: pass caption_hint into write_caption if you update its signature
+    items = load_catalog()
+    p = choose(items, log)
+    angle = ANGLES[len(log) % len(ANGLES)]
     caption, tags = write_caption(p, angle, len(log))
 
     payload = {
+        "skip": False,
         "sku": p["sku"],
         "name": p["name"],
         "date": today,
-        "media_type": media_type,
+        "media_type": "REELS",
         "media_url": f"https://raw.githubusercontent.com/{repo}/media/{fname}",
-        "drive_file_id": drive_file["id"] if drive_file else None,
+        "cart_url": cart_url_for(p),
+        "drive_file_id": drive_file["id"],
         "caption": caption + "\n\n.\n.\n" + " ".join(tags),
     }
-    os.makedirs(os.path.dirname(NEXT), exist_ok=True)
     with open(NEXT, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -281,11 +300,14 @@ def graph(method, path, **params):
 def publish():
     with open(NEXT, encoding="utf-8") as f:
         post = json.load(f)
+    if post.get("skip"):
+        print("Skipping publish:", post.get("reason", "no video in Drive"))
+        return
     if os.environ.get("DRY_RUN") == "1":
         print("DRY RUN - not publishing.")
         return
+
     ig = os.environ["IG_USER_ID"]
-    reel = post["media_type"] == "REELS"
     for _ in range(12):
         try:
             check = requests.get(post["media_url"], headers={"Range": "bytes=0-0"}, timeout=20, stream=True)
@@ -296,23 +318,23 @@ def publish():
         except Exception:
             pass
         time.sleep(10)
-    if reel:
-        c = graph(
-            "POST", f"{ig}/media",
-            media_type="REELS",
-            video_url=post["media_url"],
-            caption=post["caption"],
-            share_to_feed="true",
-        )["id"]
-    else:
-        c = graph("POST", f"{ig}/media", image_url=post["media_url"], caption=post["caption"])["id"]
-    for _ in range(60 if reel else 12):
+
+    c = graph(
+        "POST", f"{ig}/media",
+        media_type="REELS",
+        video_url=post["media_url"],
+        caption=post["caption"],
+        share_to_feed="true",
+    )["id"]
+
+    for _ in range(60):
         status = graph("GET", c, fields="status_code").get("status_code")
         if status == "FINISHED":
             break
         if status in ("ERROR", "EXPIRED"):
             sys.exit(f"Media container failed: {status}")
         time.sleep(8)
+
     media_id = graph("POST", f"{ig}/media_publish", creation_id=c)["id"]
     log = load_log()
     log.append({
