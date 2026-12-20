@@ -2,8 +2,11 @@ name: Instagram posts
 
 on:
   schedule:
-    - cron: "0 7 * * *"    # 12:30 PM IST
-    - cron: "0 14 * * *"   # 7:30 PM IST
+    - cron: "30 3 * * *"    # 9:00 AM IST
+    - cron: "0 7 * * *"     # 12:30 PM IST
+    - cron: "30 10 * * *"   # 4:00 PM IST
+    - cron: "0 14 * * *"    # 7:30 PM IST
+    - cron: "30 16 * * *"   # 10:00 PM IST
   workflow_dispatch:
     inputs:
       dry_run:
