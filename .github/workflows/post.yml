@@ -12,6 +12,13 @@ on:
       dry_run:
         description: "Dry run (do not publish)"
         default: "true"
+      post_all:
+        description: "Post all videos in Drive to-post folder (manual runs only)"
+        type: choice
+        options:
+          - "false"
+          - "true"
+        default: "false"
 
 permissions:
   contents: write
@@ -30,6 +37,8 @@ jobs:
       GDRIVE_TO_POST_FOLDER_ID: ${{ secrets.GDRIVE_TO_POST_FOLDER_ID }}
       GDRIVE_POSTED_FOLDER_ID: ${{ secrets.GDRIVE_POSTED_FOLDER_ID }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == 'true' && '1' || '0' }}
+      POST_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.post_all == 'true' && '1' || '0' }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,50 +52,75 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
-      - name: Prepare post
-        id: prep
+      - name: Run agent (single or drain all on manual dispatch)
         run: |
-          python -u agent/post.py prepare
-          if [ -n "$(ls -A out/media 2>/dev/null)" ]; then
-            echo "has_video=true" >> "$GITHUB_OUTPUT"
+          set -e
+          git config user.name "ff-bot"
+          git config user.email "bot@users.noreply.github.com"
+
+          if [ "$POST_ALL" = "1" ]; then
+            count=0
+            while true; do
+              rm -rf out/media out/next.json
+              python -u agent/post.py prepare
+              if [ ! -s out/next.json ] || grep -q '"skip"[[:space:]]*:[[:space:]]*true' out/next.json; then
+                echo "Queue empty after $count post(s); stopping."
+                break
+              fi
+              rm -rf /tmp/media && mkdir -p /tmp/media && cp -r out/media/. /tmp/media/
+              (
+                cd /tmp/media
+                git init -q -b media
+                git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
+                git add -A && git commit -qm "media"
+                git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
+              )
+              python -u agent/post.py publish
+              count=$((count + 1))
+              if [ "$DRY_RUN" = "0" ]; then
+                git add posted_log.json
+                if ! git diff --cached --quiet; then
+                  git commit -m "Update post log"
+                  git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+                  git pull --rebase --autostash origin main
+                  git push origin main
+                fi
+              fi
+            done
           else
-            echo "has_video=false" >> "$GITHUB_OUTPUT"
+            rm -rf out/media out/next.json
+            python -u agent/post.py prepare
+            if [ ! -s out/next.json ] || grep -q '"skip"[[:space:]]*:[[:space:]]*true' out/next.json; then
+              echo "No video in Drive to-post folder; skipping."
+              exit 0
+            fi
+            if [ "$DRY_RUN" = "0" ]; then
+              rm -rf /tmp/media && mkdir -p /tmp/media && cp -r out/media/. /tmp/media/
+              (
+                cd /tmp/media
+                git init -q -b media
+                git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
+                git add -A && git commit -qm "media"
+                git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
+              )
+            fi
+            python -u agent/post.py publish
+            if [ "$DRY_RUN" = "0" ]; then
+              git add posted_log.json
+              if ! git diff --cached --quiet; then
+                git commit -m "Update post log"
+                git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+                git pull --rebase --autostash origin main
+                git push origin main
+              else
+                echo "nothing to commit"
+              fi
+            fi
           fi
-      - name: Keep a copy of the reel to preview
-        if: steps.prep.outputs.has_video == 'true'
+      - name: Keep a copy of the last reel to preview
+        if: always() && hashFiles('out/media/*') != ''
         uses: actions/upload-artifact@v4
         with:
           name: reel-preview
           path: out/media/
           retention-days: 3
-      - name: Host media on a separate branch (keeps main small)
-        if: env.DRY_RUN == '0' && steps.prep.outputs.has_video == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          rm -rf /tmp/media && mkdir -p /tmp/media && cp -r out/media/. /tmp/media/
-          cd /tmp/media
-          git init -q -b media
-          git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
-          git add -A && git commit -qm "media"
-          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
-      - name: Publish post
-        if: steps.prep.outputs.has_video == 'true'
-        run: python -u agent/post.py publish
-      - name: Save post log
-        if: env.DRY_RUN == '0' && steps.prep.outputs.has_video == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -e
-          git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
-          git add posted_log.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Update post log"
-            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-            git pull --rebase --autostash origin main
-            git push origin main
-          else
-            echo "nothing to commit"
-          fi
