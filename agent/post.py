@@ -20,7 +20,8 @@ GRAPH = "https://graph.facebook.com/v21.0"
 
 BRAND = os.environ.get("BRAND_NAME", "Flame and Fondue")
 TAGLINE = os.environ.get("TAGLINE", "Warmth you can taste")
-SITE = os.environ.get("SITE_URL", "https://flameandfondue.web.app").rstrip("/")
+SITE = os.environ.get("SITE_URL", "https://flameandfondue.in").rstrip("/")
+DM_KEYWORD = os.environ.get("DM_KEYWORD", "LINK").strip() or "LINK"
 
 # Strictly edible gourmet candles (except the wick). No soy / scented tags.
 CORE_TAGS = [
@@ -69,14 +70,14 @@ ANGLES = [
     "gifting: thoughtful edible gift for Christmas, New Year, Valentine's Day, or corporate gifting (mention the Gifting Note option)",
     "date night / house party: a cozy, memorable centerpiece for romantic dates and house parties",
     "pack of 6 / variety: invite people to try all flavors together",
-    "pre-order nudge: warm, low-pressure call to order directly from the website cart link",
+    "pre-order nudge: warm, low-pressure call to comment the keyword for a DM link or tap the link in bio",
 ]
 
 TEMPLATES = [
-    "{name} is a gourmet edible candle — completely edible except the wick. {price}Add it straight to your cart: {cart_url}",
-    "Light it, enjoy the moment, then eat it! {name} is purely edible (only the wick isn't). {price}Order from our cart here: {cart_url}",
-    "Looking for a unique gift for Christmas, New Year, Valentine's, or corporate gifting? {name} is 100% edible except the wick. {price}Add to cart: {cart_url}",
-    "Romantic dates and house parties just got sweeter with {name} — an edible gourmet treat (except the wick). {price}Shop directly: {cart_url}",
+    "{name} is a gourmet edible candle — completely edible except the wick. {price}Comment \"{kw}\" for the direct cart link in your DMs, or tap the link in bio.",
+    "Light it, enjoy the moment, then eat it! {name} is purely edible (only the wick isn't). {price}Comment \"{kw}\" and we'll DM your cart link (or check the link in bio).",
+    "Looking for a unique gift for Christmas, New Year, Valentine's, or corporate gifting? {name} is 100% edible except the wick. {price}Comment \"{kw}\" for the DM link, or tap the link in bio.",
+    "Romantic dates and house parties just got sweeter with {name} — an edible gourmet treat (except the wick). {price}Comment \"{kw}\" to get the link in DMs or shop via bio.",
 ]
 
 
@@ -204,7 +205,9 @@ def clean_tags(raw_tags):
 def template_caption(p, n):
     price = f"Just {p['price']}. " if p["price"] else ""
     url = cart_url_for(p)
-    caption = TEMPLATES[n % len(TEMPLATES)].format(name=p["name"], price=price, cart_url=url)
+    caption = TEMPLATES[n % len(TEMPLATES)].format(
+        name=p["name"], price=price, cart_url=url, kw=DM_KEYWORD
+    )
     rng = random.Random(n)
     return caption, clean_tags(rng.sample(TAG_POOL, 6))
 
@@ -217,6 +220,7 @@ def write_caption(p, angle, n=0):
     prompt = f"""You write Instagram Reels captions for {BRAND}. Tagline: "{TAGLINE}".
 Product: {p['name']} {('- ' + p['price']) if p['price'] else ''} {('- ' + p['desc']) if p['desc'] else ''}
 Direct cart link: {url}
+DM automation keyword: {DM_KEYWORD}
 Angle: {angle}
 
 CRITICAL PRODUCT FACTS:
@@ -225,7 +229,7 @@ CRITICAL PRODUCT FACTS:
 - NEVER use the words: soy, scented, fragrance, aromatherapy, beeswax, paraffin.
 
 Rules: warm, appetizing, concise (40-80 words), 1-2 emojis max.
-Include the exact direct cart link ({url}) in the caption so viewers can add the product to their cart.
+End with a call to action telling viewers to comment "{DM_KEYWORD}" so DM automation can send the clickable cart link ({url}), or tap the link in bio.
 Do not invent discounts, stock counts, or health claims. Only use the price given.
 Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 6 to 8 relevant tags focusing on edible treats, Christmas, New Year, Valentine's Day, corporate gifts, romantic dates, and house parties]}}"""
     try:
@@ -239,8 +243,10 @@ Return ONLY JSON: {{"caption": "...", "hashtags": ["#tag", ... 6 to 8 relevant t
         text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
         data = json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip())
         caption = data["caption"].strip()
+        if re.search(rf"\b{re.escape(DM_KEYWORD)}\b", caption, flags=re.I) is None:
+            caption += f'\n\nComment "{DM_KEYWORD}" for the cart link in DMs (or tap the link in bio).'
         if url not in caption:
-            caption += f"\n\nAdd to cart: {url}"
+            caption += f"\nCart: {url}"
         return caption, clean_tags(data.get("hashtags", []))
     except Exception as e:
         print("Gemini failed, using template caption:", e)
@@ -272,6 +278,7 @@ def prepare():
     p = choose(items, log)
     angle = ANGLES[len(log) % len(ANGLES)]
     caption, tags = write_caption(p, angle, len(log))
+    cart_url = cart_url_for(p)
 
     payload = {
         "skip": False,
@@ -280,7 +287,8 @@ def prepare():
         "date": today,
         "media_type": "REELS",
         "media_url": f"https://raw.githubusercontent.com/{repo}/media/{fname}",
-        "cart_url": cart_url_for(p),
+        "cart_url": cart_url,
+        "dm_keyword": DM_KEYWORD,
         "drive_file_id": drive_file["id"],
         "caption": caption + "\n\n.\n.\n" + " ".join(tags),
     }
@@ -345,13 +353,17 @@ def publish():
     log = load_log()
     log.append({
         "sku": post["sku"],
+        "name": post.get("name", ""),
+        "cart_url": post.get("cart_url", ""),
+        "dm_keyword": post.get("dm_keyword", DM_KEYWORD),
         "date": post["date"],
         "media_id": media_id,
         "posted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     })
     with open(LOG, "w", encoding="utf-8") as f:
         json.dump(log, f, indent=2)
-    move_drive_file(post.get("drive_file_id"))
+    if os.environ.get("DRY_RUN") != "1":
+        move_drive_file(post.get("drive_file_id"))
     print("Published:", media_id)
 
 
