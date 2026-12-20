@@ -41,20 +41,23 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
       - name: Prepare post
-        run: python -u agent/post.py prepare
-      - name: Inspect out directory
+        id: prep
         run: |
-          ls -la out || echo "NO out/ DIR"
-          ls -la out/media || echo "NO out/media/ DIR"
-          cat out/next.json || echo "NO out/next.json"
+          python -u agent/post.py prepare
+          if [ -n "$(ls -A out/media 2>/dev/null)" ]; then
+            echo "has_video=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_video=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Keep a copy of the reel to preview
+        if: steps.prep.outputs.has_video == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: reel-preview
           path: out/media/
           retention-days: 3
       - name: Host media on a separate branch (keeps main small)
-        if: env.DRY_RUN == '0'
+        if: env.DRY_RUN == '0' && steps.prep.outputs.has_video == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -66,9 +69,10 @@ jobs:
           git add -A && git commit -qm "media"
           git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
       - name: Publish post
-        run: python agent/post.py publish
+        if: steps.prep.outputs.has_video == 'true'
+        run: python -u agent/post.py publish
       - name: Save post log
-        if: env.DRY_RUN == '0'
+        if: env.DRY_RUN == '0' && steps.prep.outputs.has_video == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
