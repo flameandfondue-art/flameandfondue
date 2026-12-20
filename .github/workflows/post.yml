@@ -41,6 +41,9 @@ jobs:
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
           pip install -r requirements.txt
       - run: python agent/post.py prepare
+          ls -la out || echo "NO out/ DIR"
+          ls -la out/media || echo "NO out/media/ DIR"
+          cat out/next.json || echo "NO out/next.json"
       - name: Keep a copy of the reel to preview
         uses: actions/upload-artifact@v4
         with:
