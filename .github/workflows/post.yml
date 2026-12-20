@@ -29,6 +29,8 @@ jobs:
   post:
     runs-on: ubuntu-latest
     env:
+      SITE_URL: "https://flameandfondue.in"
+      DM_KEYWORD: "LINK"
       CATALOG_CSV_URL: ${{ secrets.CATALOG_CSV_URL }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
@@ -67,14 +69,16 @@ jobs:
                 echo "Queue empty after $count post(s); stopping."
                 break
               fi
-              rm -rf /tmp/media && mkdir -p /tmp/media && cp -r out/media/. /tmp/media/
-              (
-                cd /tmp/media
-                git init -q -b media
-                git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
-                git add -A && git commit -qm "media"
-                git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
-              )
+              if [ "$DRY_RUN" = "0" ]; then
+                rm -rf /tmp/media && mkdir -p /tmp/media && cp -r out/media/. /tmp/media/
+                (
+                  cd /tmp/media
+                  git init -q -b media
+                  git config user.name "ff-bot" && git config user.email "bot@users.noreply.github.com"
+                  git add -A && git commit -qm "media"
+                  git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" media
+                )
+              fi
               python -u agent/post.py publish
               count=$((count + 1))
               if [ "$DRY_RUN" = "0" ]; then
