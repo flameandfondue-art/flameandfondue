@@ -40,7 +40,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
           pip install -r requirements.txt
-      - run: python agent/post.py prepare
+      - name: Prepare post
+      - run: python -u agent/post.py prepare
+      - name: Inspect out directory
+      - run: |
           ls -la out || echo "NO out/ DIR"
           ls -la out/media || echo "NO out/media/ DIR"
           cat out/next.json || echo "NO out/next.json"
