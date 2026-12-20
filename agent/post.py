@@ -13,9 +13,6 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
-DRIVE_TO_POST = os.environ.get("GDRIVE_TO_POST_FOLDER_ID", "")
-DRIVE_POSTED = os.environ.get("GDRIVE_POSTED_FOLDER_ID", "")
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = os.path.join(ROOT, "posted_log.json")
 NEXT = os.path.join(ROOT, "out", "next.json")
@@ -83,9 +80,17 @@ TEMPLATES = [
 ]
 
 
+def get_drive_folders():
+    return (
+        os.environ.get("GDRIVE_TO_POST_FOLDER_ID", ""),
+        os.environ.get("GDRIVE_POSTED_FOLDER_ID", ""),
+    )
+
+
 def drive_service():
+    drive_to_post, _ = get_drive_folders()
     raw = os.environ.get("GDRIVE_SERVICE_ACCOUNT_JSON", "")
-    if not raw or not DRIVE_TO_POST:
+    if not raw or not drive_to_post:
         return None
     creds = service_account.Credentials.from_service_account_info(
         json.loads(raw),
@@ -95,10 +100,11 @@ def drive_service():
 
 
 def fetch_drive_reel(dest_path):
+    drive_to_post, _ = get_drive_folders()
     svc = drive_service()
     if not svc:
         return None
-    q = f"'{DRIVE_TO_POST}' in parents and mimeType='video/mp4' and trashed=false"
+    q = f"'{drive_to_post}' in parents and mimeType='video/mp4' and trashed=false"
     files = svc.files().list(
         q=q, pageSize=1, orderBy="createdTime", fields="files(id,name)"
     ).execute().get("files", [])
@@ -116,13 +122,14 @@ def fetch_drive_reel(dest_path):
 
 
 def move_drive_file(file_id):
+    drive_to_post, drive_posted = get_drive_folders()
     svc = drive_service()
-    if not svc or not file_id or not DRIVE_POSTED:
+    if not svc or not file_id or not drive_posted or not drive_to_post:
         return
     svc.files().update(
         fileId=file_id,
-        addParents=DRIVE_POSTED,
-        removeParents=DRIVE_TO_POST,
+        addParents=drive_posted,
+        removeParents=drive_to_post,
         fields="id,parents",
     ).execute()
 
@@ -143,7 +150,6 @@ def pick(row, *names):
 
 
 def cart_url_for(p):
-    # Direct website cart link for this product
     return p.get("cart_url") or f"{SITE}/?sku={quote_plus(p['sku'])}"
 
 
@@ -245,7 +251,8 @@ def prepare():
     os.makedirs(os.path.dirname(NEXT), exist_ok=True)
     log = load_log()
     today = datetime.date.today().isoformat()
-    base = f"{today}-{len(log)+1:04d}"
+    suffix = int(time.time()) % 10000
+    base = f"{today}-{len(log)+1:04d}-{suffix:04d}"
     repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
     media_dir = os.path.join(ROOT, "out", "media")
     os.makedirs(media_dir, exist_ok=True)
@@ -254,7 +261,6 @@ def prepare():
     mp4_path = os.path.join(media_dir, fname)
     drive_file = fetch_drive_reel(mp4_path)
 
-    # Only post when there is an .mp4 in the Google Drive to-post folder
     if not drive_file:
         payload = {"skip": True, "reason": "No .mp4 found in Google Drive to-post folder."}
         with open(NEXT, "w", encoding="utf-8") as f:
